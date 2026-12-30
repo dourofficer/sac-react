@@ -1,0 +1,323 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\DeclareSymbolFont{timesdigits}{OT1}{ptm}{m}{n}
+\SetSymbolFont{timesdigits}{bold}{OT1}{ptm}{b}{n}
+\DeclareMathSymbol{0}{\mathalpha}{timesdigits}{`0}
+\DeclareMathSymbol{1}{\mathalpha}{timesdigits}{`1}
+\DeclareMathSymbol{2}{\mathalpha}{timesdigits}{`2}
+\DeclareMathSymbol{3}{\mathalpha}{timesdigits}{`3}
+\DeclareMathSymbol{4}{\mathalpha}{timesdigits}{`4}
+\DeclareMathSymbol{5}{\mathalpha}{timesdigits}{`5}
+\DeclareMathSymbol{6}{\mathalpha}{timesdigits}{`6}
+\DeclareMathSymbol{7}{\mathalpha}{timesdigits}{`7}
+\DeclareMathSymbol{8}{\mathalpha}{timesdigits}{`8}
+\DeclareMathSymbol{9}{\mathalpha}{timesdigits}{`9}
+\DeclareMathAlphabet{\mathrm}{OT1}{ptm}{m}{n}
+\DeclareMathAlphabet{\mathbf}{OT1}{ptm}{b}{n}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{multirow}
+\usepackage[table]{xcolor}
+\usepackage{url}
+\usepackage{microtype}
+\usepackage[hidelinks]{hyperref}
+
+% Restrained palette harmonized with figures
+\definecolor{secblue}{HTML}{1A387A}
+\definecolor{algbg}{HTML}{F2F5FB}
+\definecolor{phasebg}{gray}{0.96}
+\definecolor{commentgray}{gray}{0.38}
+\definecolor{rowgray}{gray}{0.92}
+
+\newcounter{algorithm}
+\newcommand{\algline}[1]{\makebox[1.4em][r]{\textbf{#1:}}\hspace{0.35em}}
+\newcommand{\algcomment}[1]{\hfill{\scriptsize\textcolor{commentgray}{$\triangleright$ #1}}}
+\newcommand{\tabnote}[1]{\par\vspace{2.5pt}{\footnotesize\raggedright #1\par}}
+
+\begin{document}
+
+\title{Beyond Tool Calling: Executable Search-as-Code for Retrieval on Semi-Structured Corpora}
+
+\author{\IEEEauthorblockN{Anonymous Authors}
+\IEEEauthorblockA{Paper under double-blind review}}
+
+\maketitle
+
+\begin{abstract}
+Agentic retrieval systems typically follow ReAct, interleaving natural-language reasoning with a single retrieval call per language-model turn. On semi-structured corpora that require multi-hop graph joins, metadata filtering, set intersections, and fallback relaxation, this step-by-step loop quickly exhausts available turns and bloats prompt context. Search-as-Code (SaC) instead casts retrieval as code generation, allowing a language model to compose multi-step retrieval workflows in executable Python. In this work, we design and study a training-free SaC architecture built over eleven domain-agnostic retrieval primitives---spanning lexical and dense search, graph traversal, metadata and text filtering, set algebra, passage inspection, and neural reranking---so each turn can chain multi-hop joins, inspect intermediate items, and branch conditionally when strict constraints return empty. Across 1,010 queries on four semi-structured benchmarks (STaRK-Prime, STaRK-MAG, STaRK-Amazon, and MultiHop-RAG) under matched primitive access, SaC outperforms ReAct and six other retrieval and planning baselines across macro nDCG@20 (61.52, $+7.54$ over ReAct), Hit@1 (63.10, $+7.89$), Hit@5, and Recall@20 while using fewer turns than any multi-turn baseline. Controlled comparisons further show that these gains stem from in-turn programmatic control flow rather than call batching, enabling two-turn SaC to surpass twelve-turn ReAct variants with $6\times$ fewer turns and $7.2\text{--}7.8\times$ fewer prompt tokens.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Search-as-Code, Agentic Information Retrieval, ReAct, Semi-Structured Knowledge Bases, Programmatic Tool Calling
+\end{IEEEkeywords}
+
+% ====================================================================
+\section{Introduction}
+
+Information-seeking queries in scientific, enterprise, and news domains increasingly span semi-structured corpora pairing free-text documents with relational graphs and metadata~\cite{wu2024stark,tang2024multihoprag,biswal2025tag}. Finding gene targets shared by two drugs in a biomedical graph, locating papers from a given institution on a specific topic~\cite{wu2024stark}, or comparing news reports across sources and dates~\cite{tang2024multihoprag} exceeds single-shot passage similarity: it requires composing lexical and semantic search with multi-hop graph traversal, metadata filtering, set operations, and constraint relaxation when a strict join returns empty~\cite{wu2024stark}.
+
+Most agentic retrieval systems follow sequential tool calling, exemplified by ReAct~\cite{yao2023react} and IRCoT~\cite{trivedi2023ircot}, interleaving natural-language reasoning with one retrieval call per turn. As shown in Fig.~\ref{fig:trace}a, executing a multi-hop join step-by-step can exhaust max turns on a single strict path, leaving no turns to recover from an empty intersection. Plan-based agents reduce turn count by batching calls: ReWOO~\cite{xu2023rewoo} predicts a full call sequence upfront without intermediate observations, whereas LLMCompiler~\cite{kim2024llmcompiler} generates a directed acyclic graph (DAG) of parallel calls and replans across turns. Yet both rely on static tool-call templates with placeholder references that break easily on multi-step joins and cannot branch conditionally within a turn.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig0_paradigm_trace.pdf}
+\caption{Execution comparison on an authentic STaRK-Prime biomedical query~\cite{wu2024stark}. (a) ReAct issues one primitive per turn, exhausting its six max turns on an empty strict target-edge intersection. (b) SaC (Ours) composes both lookups, typed joins, and intersection in Turn~1, reuses drug variables in Turn~2 to relax the edge constraint across all gene relations, and isolates the ground-truth gene at Rank~1 in three turns.}
+\label{fig:trace}
+\end{figure*}
+
+Search-as-Code (SaC)~\cite{perplexity2026sac}, extending code-based action agents~\cite{wang2024codeact,anthropic2025mcp}, instead casts retrieval as code generation: each turn, the language model writes an executable Python program over composable retrieval primitives to express joins, set algebra, loops, and conditional fallbacks (Fig.~\ref{fig:trace}b). However, existing programmatic search studies focus exclusively on unstructured text QA, operating over a two-function retrieve-and-answer interface on Wikipedia~\cite{sun2026pyrag} or text candidate workspaces for web search~\cite{qian2026psa}. Conversely, methods for semi-structured corpora~\cite{wu2024avatar,li2025mfar,lee2025hybgrag,lei2025mor} couple bespoke pipelines with task-trained retrievers rather than isolating the search architecture itself. Prior code-versus-ReAct comparisons also omit parallel tool calling and DAG-restricted Python baselines, leaving unclear whether gains come from call batching or programmatic control flow. We therefore study a training-free SaC architecture over eleven domain-agnostic retrieval primitives across 1,010 semi-structured queries, asking: \emph{Are executable SaC programs more effective for retrieval on semi-structured corpora than sequential, parallel, and DAG-based tool-calling agents?}
+
+\textbf{Contributions.}
+\begin{itemize}
+  \item \textbf{Comprehensive evaluation of SaC:} Under matched access to eleven primitives across 1,010 queries on four semi-structured benchmarks, SaC outperforms ReAct, parallel ReAct, and five other retrieval and planning baselines, reaching 61.52 macro nDCG@20 ($+7.54$ over ReAct, $+6.04$ over parallel ReAct) in 4.79 turns.
+  \item \textbf{Mechanistic strengths of SaC:} Contrasting full Python programs against static call-DAG Python (without conditionals or loops) and minimal prompting shows that SaC's gains stem primarily from executable control flow---in-turn conditional fallbacks, loops, and inspection ($+5.80$ macro nDCG@20; $+13.31$ on STaRK-MAG)---rather than call batching.
+  \item \textbf{Extensive ablations on max turns, models, and domains:} Across max-turn settings, four backbones (9B--32B), and query domains, two-turn SaC surpasses twelve-turn ReAct variants using $7.2\text{--}7.8\times$ fewer prompt tokens, scales consistently across 14B+ code-capable models, and clarifies when single-pass hybrid search suffices.
+\end{itemize}
+
+% ====================================================================
+\section{Related Work}
+
+\textbf{Code-as-Action and Programmatic Retrieval.} Delegating symbolic computation to Python programs began with PAL~\cite{gao2023pal}, PoT~\cite{chen2023pot}, and Binder~\cite{cheng2023binder}. CodeAct~\cite{wang2024codeact} extended executable Python actions to multi-turn agents, while LOTUS~\cite{patel2025lotus} and TAG~\cite{biswal2025tag} introduced semantic-relational query operators over structured tables. Recent industry reports~\cite{perplexity2026sac,anthropic2025mcp} and preprints~\cite{sun2026pyrag,qian2026psa} apply code generation to unstructured Wikipedia and web search. We instead study semi-structured graph and metadata corpora under matched primitives, comparing against parallel tool calling and DAG-restricted Python to separate control flow from batching.
+
+\textbf{Agentic Retrieval and Planning.} Sequential search agents such as ReAct~\cite{yao2023react} and IRCoT~\cite{trivedi2023ircot} alternate reasoning steps with single retrieval calls, whereas plan-based methods such as ReWOO~\cite{xu2023rewoo} and LLMCompiler~\cite{kim2024llmcompiler} predict static call sequences or parallel dependency graphs. Reinforcement-learned search agents (Search-o1~\cite{li2025searcho1}, Search-R1~\cite{jin2025searchr1}, DeepResearcher~\cite{zheng2025deepresearcher}) train policies over text-search endpoints; SaC is training-free and complementary to backbone policy training.
+
+\textbf{Semi-Structured Knowledge Bases.} Benchmarks such as STaRK~\cite{wu2024stark} and MultiHop-RAG~\cite{tang2024multihoprag} pair free-text documents with relational graphs or metadata fields, contrasting with unstructured set and exclusion benchmarks such as QUEST~\cite{malaviya2023quest} and ExcluIR~\cite{zhang2025excluir}. Domain-specialized systems (AvaTaR~\cite{wu2024avatar}, MFAR~\cite{li2025mfar}, HybGRAG~\cite{lee2025hybgrag}, MoR~\cite{lei2025mor}, HippoRAG~\cite{gutierrez2024hipporag}) optimize custom retrievers, routers, or task prompts rather than comparing agent architectures over shared retrieval primitives.
+
+% ====================================================================
+\section{Method}
+
+\subsection{Problem Formulation}
+
+We consider retrieval over a semi-structured corpus whose items---such as biomedical entities, academic papers, products, or news articles---pair free-text passages with structured metadata attributes (for example, entity type, publication date, source, or venue) and, when a knowledge graph is available, typed relational edges connecting related items.
+
+Given a natural-language query $q$ and a limit of at most $T$ language-model turns (max turns $T$), a search agent interacts with the corpus through a fixed set of predefined operations, which we call \emph{primitives}. At each turn $t\in\{1,\dots,T\}$, the agent invokes one or more primitives to search, traverse, filter, or combine corpus items and observes a compact preview of the top items in the resulting candidate list $R^{(t)}$. Once the agent terminates or reaches max turns $T$, let $\tilde{R}$ denote its latest non-empty candidate list of $N$ candidates. To ensure that accuracy differences reflect the search process rather than output formatting, a shared cross-encoder $f_{\mathrm{ce}}$ reranks $\tilde{R}$ against $q$ to produce the final top-$k$ list ($k \ll N$):
+\begin{equation}
+\hat{R}_{k} = \mathrm{Top}_{k}\bigl(f_{\mathrm{ce}}(q,\tilde{R})\bigr),
+\label{eq:finalize}
+\end{equation}
+which is evaluated against the ground-truth relevant set $G(q)$.
+
+\subsection{Retrieval Primitives}
+
+To compare SaC fairly against sequential, parallel, and plan-based retrieval regimes on semi-structured data, we design a shared, paradigm-neutral primitive set $\mathcal{T}$ expressive enough for multi-hop graph and metadata queries yet callable identically via single tool calls, parallel tool batches, static call DAGs, or Python code---isolating how each regime orchestrates search rather than differences in underlying tools.
+
+Each \emph{primitive} in $\mathcal{T}$ is an atomic, domain-agnostic operation that queries an index or transforms existing results. Every primitive consumes and returns a uniform \emph{candidate list}---an ordered, deduplicated sequence of items exposing read-only title, text, score, and metadata fields---so search outputs feed directly into graph expansion, filtering, and set algebra. Paired with a corpus schema of entity types, edge types, and metadata keys, $\mathcal{T}$ comprises eleven primitives across four roles:
+\begin{itemize}
+  \item \textbf{Search and neural reranking} (3): \emph{lexical search} and \emph{dense semantic search} retrieve top-matching items for a text query (with an optional entity-type filter), while \emph{cross-encoder reranking} re-scores a candidate list against a query to sharpen precision.
+  \item \textbf{Graph traversal and filtering} (3): \emph{neighborhood expansion} follows one-hop edges from all items in a candidate list (with optional edge- and target-type filters) and ranks unique neighbors via reciprocal rank fusion (RRF); \emph{metadata filtering} retains items whose attribute satisfies an exact, negated, substring, numeric/date range, or set-membership test; and \emph{text filtering} includes or excludes items by title-and-passage substrings.
+  \item \textbf{Set algebra} (3): \emph{union} merges candidate lists via RRF, \emph{intersection} retains shared items ordered by combined RRF score, and \emph{difference} removes items in exclusion lists.
+  \item \textbf{Inspection and list construction} (2): \emph{passage reading} extracts a query-focused text window from a selected item for verification, and \emph{list construction} packs filtered or reordered items into a deduplicated candidate list.
+\end{itemize}
+
+\subsection{Programmatic Composition in SaC}
+
+Algorithm~\ref{alg:sac} summarizes multi-turn retrieval in SaC. Instead of issuing one primitive call per turn like ReAct, each turn $t$ prompts the language model for brief reasoning and an executable Python program $c_t$ over $\mathcal{T}$ (lines~3--5).
+
+\textbf{Single-turn composition and control flow.} Within one program $c_t$, the model chains multiple primitives and control-flow statements to test a full retrieval hypothesis at once: it binds intermediate candidate lists to variables, combines multi-hop branches via set operations, loops over candidate slices, and inspects read-only item fields (title, text, score, metadata). Crucially, conditional branches let $c_t$ react to intermediate results mid-turn---for instance, checking if a strict graph intersection is empty and immediately trying a broader relation before returning $R^{(t)}$ (external imports and I/O are disabled).
+
+\begin{figure}[t]
+\refstepcounter{algorithm}\label{alg:sac}
+\centering
+\footnotesize\renewcommand{\arraystretch}{1.06}
+\begin{tabular}{@{}p{0.98\columnwidth}@{}}
+\toprule
+\rowcolor{algbg}\textbf{\textcolor{secblue}{Algorithm \thealgorithm:}} \textbf{Search-as-Code (SaC) Retrieval} \\
+\midrule
+\rowcolor{phasebg}\textbf{Input:} Query $q$, schema $S$, primitives $\mathcal{T}$, max turns $T$, cutoff $k$ \\
+\algline{1}$\Sigma \gets \mathcal{T};\; \mathcal{H} \gets [(S, q)];\; \tilde{R} \gets \emptyset$ \algcomment{initialize workspace} \\
+\algline{2}\textbf{for} $t = 1, \dots, T$ \textbf{do} \\
+\algline{3}\quad $u_t \gets \mathrm{LLM}(\mathcal{H})$ \algcomment{generate turn response} \\
+\algline{4}\quad \textbf{if} $u_t$ signals completion \textbf{then break} \\
+\algline{5}\quad $c_t \gets \mathrm{ExtractPython}(u_t)$ \algcomment{extract Python program} \\
+\algline{6}\quad $(R^{(t)}, o_t, \Sigma) \gets \mathrm{Execute}(c_t, \Sigma)$ \algcomment{run over $\mathcal{T}$, update state} \\
+\algline{7}\quad \textbf{if} $|R^{(t)}| > 0$ \textbf{then} $\tilde{R} \gets R^{(t)}$ \algcomment{keep latest non-empty list} \\
+\algline{8}\quad $\mathcal{H} \gets \mathcal{H} \cup [(u_t, \mathrm{Preview}(R^{(t)}, o_t))]$ \algcomment{append turn feedback} \\
+\midrule
+\rowcolor{phasebg}\textbf{Final Reranking:} \\
+\algline{9}$\hat{R}_{k} \gets \mathrm{Top}_{k}\bigl(f_{\mathrm{ce}}(q, \tilde{R})\bigr)$ \algcomment{score via Eq.~\eqref{eq:finalize}} \\
+\algline{10}\textbf{return} $\hat{R}_{k}$ \\
+\bottomrule
+\end{tabular}
+\end{figure}
+
+\textbf{Cross-turn workspace persistence and compact feedback.} Executing $c_t$ updates the persistent variable workspace $\Sigma$ and returns short feedback $o_t$ with any printed diagnostics or runtime errors (line~6). Rather than appending full intermediate lists to history $\mathcal{H}$, the system records only a compact preview of $R^{(t)}$ with $o_t$ (line~8), keeping prompt context concise while earlier candidate lists remain live variables in $\Sigma$ across turns (Turn~2 of Fig.~\ref{fig:trace}b). On mid-program exceptions, prior bindings in $\Sigma$ survive and $o_t$ reports the failing line for repair on turn $t+1$. Once the preview confirms $R^{(t)}$ satisfies $q$ (or max turns $T$ is reached), the loop ends and $\tilde{R}$ is reranked via Eq.~\eqref{eq:finalize}.
+
+% ====================================================================
+\section{Experimental Setup}
+
+\subsection{Data}
+
+Table~\ref{tab:data} summarizes our four semi-structured benchmarks ($n=1{,}010$ queries total). STaRK-Prime, STaRK-MAG, and STaRK-Amazon~\cite{wu2024stark} use the official 10\% agent-evaluation test splits released by the benchmark, spanning biomedical, academic, and e-commerce knowledge graphs. MultiHop-RAG~\cite{tang2024multihoprag} uses a stratified 300-query split (100 comparison, 100 inference, 100 temporal) over news articles annotated with source, publication date, category, and author fields.
+
+\subsection{Models and Indexing}
+
+All corpora are indexed with BM25, BGE-M3~\cite{chen2024bgem3} dense embeddings, undirected graph adjacency lists, and BGE-Reranker-v2-M3~\cite{chen2024bgem3} cross-encoder reranking. All search methods share identical per-query resource limits: at most 24 index searches (up to 500 items each), 1,000 reranked items, and 500 list operations. Each turn displays the top 8 items of $R^{(t)}$, and final reranking (Eq.~\eqref{eq:finalize}) scores up to $N=100$ candidates in $\tilde{R}$ to return $k=20$ items. Agents use greedy decoding (temperature 0, 2,048 max output tokens) with default max turns $T=6$. Our primary model is Qwen3.5-27B served via vLLM on three H100 80GB GPUs. Cross-model runs evaluate Qwen3.5-9B, Qwen3-14B, and Qwen2.5-32B-Instruct alongside Qwen3.5-27B on STaRK-Prime, STaRK-MAG, and MultiHop-RAG ($n=846$); single-threaded latency uses 100 STaRK queries (50 Prime, 50 MAG).
+
+\begin{table}[t]
+\centering
+\caption{Semi-Structured Benchmark Statistics}
+\label{tab:data}
+\footnotesize
+\begin{tabular*}{\columnwidth}{@{\extracolsep{\fill}}llrrr@{}}
+\toprule
+Benchmark & Domain & Nodes & Edges & Queries \\
+\midrule
+STaRK-Prime & Biomedical KG & 129,375 & 8,100,498 & 280 \\
+STaRK-MAG & Academic graph & 1,872,968 & 19,921,497 & 266 \\
+STaRK-Amazon & E-commerce & 1,035,542 & 5,382,638 & 164 \\
+MultiHop-RAG & Structured news & 609 & --- & 300 \\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+\begin{table*}[t]
+\centering
+\caption{Primary Retrieval Comparison on Qwen3.5-27B (nDCG@20, Hit@1, and Hit@5, \%, $n=1{,}010$, Max Turns $T=6$)}
+\label{tab:main}
+\small
+\setlength{\tabcolsep}{1.85pt}
+\renewcommand{\arraystretch}{0.90}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lcccccccccccccccccc@{}}
+\toprule
+ & \multicolumn{3}{c}{STaRK-Prime} & \multicolumn{3}{c}{STaRK-MAG} & \multicolumn{3}{c}{STaRK-Amazon} & \multicolumn{3}{c}{MultiHop-RAG} & \multicolumn{3}{c}{Macro} & \multicolumn{3}{c}{Per-Query Cost} \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}\cmidrule(lr){8-10}\cmidrule(lr){11-13}\cmidrule(lr){14-16}\cmidrule(lr){17-19}
+Method & nDCG & H@1 & H@5 & nDCG & H@1 & H@5 & nDCG & H@1 & H@5 & nDCG & H@1 & H@5 & nDCG & H@1 & H@5 & Turns & Tok & Err \\
+\midrule
+\multicolumn{19}{@{}l@{}}{\emph{Non-Agentic and Query Rewriting}} \\
+Fixed ($T{=}0$) & 30.42 & 23.21 & 37.86 & 45.28 & 38.35 & 59.77 & \textbf{53.96} & 54.27 & \textbf{79.88} & 75.13 & 72.00 & 96.33 & 51.20 & 46.96 & 68.46 & 0.00 & 0.00 & 0.00 \\
+IRCoT & 30.78 & 23.57 & 37.86 & 42.65 & 37.59 & 56.77 & 53.73 & 56.71 & 79.27 & 75.26 & 72.00 & 96.33 & 50.61 & 47.47 & 67.56 & 5.15 & 10.99 & 1.13 \\
+\midrule
+\multicolumn{19}{@{}l@{}}{\emph{Upfront and DAG Planners}} \\
+ReWOO ($T{=}1$) & 32.20 & 26.43 & 41.43 & 59.23 & 64.29 & 72.56 & 52.60 & \textbf{59.76} & 76.22 & 68.07 & 76.33 & 91.00 & 53.03 & 56.70 & 70.30 & 1.00 & 1.20 & 1.42 \\
+LLMCompiler & 32.36 & 25.36 & 41.79 & 54.23 & 56.02 & 69.55 & 45.58 & 53.66 & 69.51 & 69.48 & 72.00 & 96.33 & 50.41 & 51.76 & 69.30 & 5.26 & 14.40 & 57.84 \\
+\midrule
+\multicolumn{19}{@{}l@{}}{\emph{Tool-Calling Agents}} \\
+ReAct & 36.41 & 29.29 & 46.79 & 59.51 & 64.66 & 74.44 & 48.80 & 54.88 & 72.56 & 71.21 & 72.00 & 96.00 & 53.98 & 55.21 & 72.45 & 5.57 & 16.57 & 0.00 \\
+ReAct-Par & 40.74 & 32.14 & 51.43 & 59.57 & 61.65 & 72.18 & 48.38 & 53.05 & 71.34 & 73.24 & 74.33 & 98.00 & 55.48 & 55.29 & 73.24 & 5.22 & 16.40 & 0.74 \\
+\midrule
+\multicolumn{19}{@{}l@{}}{\emph{Programmatic Search}} \\
+DAG-SaC & 42.77 & 37.14 & 54.64 & 58.93 & 61.65 & 72.93 & 43.70 & 50.61 & 68.29 & \underline{\textbf{77.49}} & 78.33 & 97.67 & 55.72 & 56.94 & 73.38 & 5.31 & 15.83 & 8.62 \\
+\rowcolor{rowgray}\textbf{SaC (Ours)} & \underline{\textbf{48.14}} & \underline{\textbf{42.14}} & \underline{\textbf{59.64}} & \underline{\textbf{72.24}} & \underline{\textbf{74.06}} & \underline{\textbf{84.59}} & \underline{48.25} & \underline{54.88} & \underline{73.78} & 77.44 & \underline{\textbf{81.33}} & \underline{\textbf{98.33}} & \underline{\textbf{61.52}} & \underline{\textbf{63.10}} & \underline{\textbf{79.09}} & 4.79 & 20.78 & 15.61 \\
+\bottomrule
+\end{tabular}%
+}
+\tabnote{nDCG: nDCG@20; H@1, H@5: Hit@1 and Hit@5; Tok: mean prompt tokens in thousands; Err: queries with any execution error (\%). Bold marks overall column best; \underline{underline} marks best programmatic method.}
+\end{table*}
+
+\subsection{Baselines}
+
+We compare SaC against seven baselines grouped into the four categories in Table~\ref{tab:main}:
+\begin{itemize}
+  \item \emph{Non-Agentic and Query Rewriting:} Fixed ($T=0$: RRF fusion of BM25 top-100 and dense top-100 plus cross-encoder reranking) and IRCoT~\cite{trivedi2023ircot} (chain-of-thought query rewriting with cross-turn candidate pooling).
+  \item \emph{Upfront and DAG Planners:} ReWOO~\cite{xu2023rewoo} ($T=1$ static plan with placeholder variables) and LLMCompiler~\cite{kim2024llmcompiler} (parallel call-DAGs, up to 16 calls/turn, with replanning).
+  \item \emph{Tool-Calling Agents:} ReAct~\cite{yao2023react} (one JSON primitive call/turn) and ReAct-Par (parallel ReAct issuing up to 16 chained JSON calls/turn).
+  \item \emph{Programmatic Search:} DAG-SaC (restricts each Python turn to a static dataflow DAG of up to 16 primitive-call assignments, without conditionals, loops, or item inspection) and SaC (Ours; full Python control flow).
+\end{itemize}
+
+\subsection{Evaluation Metrics}
+
+Setting $k=20$ and letting $|G(q)|$ denote the number of ground-truth relevant items in $G(q)$, we report retrieval accuracy over $\hat{R}_{20}$ (Eq.~\eqref{eq:finalize}) as percentages on nDCG@20 (primary), Hit@1 and Hit@5 (whether at least one item in $G(q)$ appears in the top 1 or top 5), and Recall@20 ($|G(q)\cap\hat{R}_{20}|/|G(q)|$). Cost and reliability are measured by mean turns, prompt tokens, query error rate (queries with any syntax, schema, or runtime error), and single-threaded median/p95 latency.
+
+% ====================================================================
+\section{Results and Analysis}
+
+\begin{table}[t]
+\centering
+\caption{Recall@20 on Qwen3.5-27B (\%, $n=1{,}010$, Max Turns $T=6$)}
+\label{tab:multimetric}
+\footnotesize
+\setlength{\tabcolsep}{5.6pt}
+\renewcommand{\arraystretch}{0.95}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+Method & Prime & MAG & Amazon & MHop & Macro \\
+\midrule
+Fixed ($T{=}0$) & 42.12 & 56.41 & \textbf{62.40} & 90.22 & 62.79 \\
+IRCoT & 43.19 & 51.22 & 60.34 & \textbf{90.81} & 61.39 \\
+ReWOO ($T{=}1$) & 40.65 & 61.86 & 55.53 & 73.22 & 57.82 \\
+LLMCompiler & 41.70 & 57.89 & 47.14 & 79.83 & 56.64 \\
+ReAct & 45.19 & 61.31 & 51.91 & 82.50 & 60.23 \\
+ReAct-Par & 52.40 & 62.67 & 50.70 & 83.53 & 62.33 \\
+DAG-SaC & 52.31 & 60.83 & 45.77 & \underline{86.50} & 61.35 \\
+\rowcolor{rowgray}\textbf{SaC (Ours)} & \underline{\textbf{57.15}} & \underline{\textbf{74.90}} & \underline{49.92} & 82.61 & \underline{\textbf{66.15}} \\
+\bottomrule
+\end{tabular}%
+}
+\tabnote{Prime, MAG, Amazon: STaRK benchmarks; MHop: MultiHop-RAG. Bold marks overall column best; \underline{underline} marks best programmatic method.}
+\end{table}
+
+\subsection{Main Comparison Across Paradigms}
+
+\textbf{Primary nDCG@20, Hit@1, and Hit@5 comparison.} Across all four benchmarks at max turns $T=6$ (Table~\ref{tab:main}), SaC (Ours) ranks first on every macro metric---61.52 nDCG@20, 63.10 Hit@1, and 79.09 Hit@5---in the fewest turns among multi-turn agents (4.79). Gains peak on the multi-hop knowledge graphs STaRK-Prime and STaRK-MAG ($+11.73$ and $+12.73$ nDCG@20 over ReAct), and SaC also leads MultiHop-RAG on Hit@1 (81.33) and Hit@5, whereas review-centric STaRK-Amazon favors single-pass Fixed and single-turn ReWOO (Section~\ref{sec:scaling}). Static-DAG Python (DAG-SaC) merely matches parallel tool calling (ReAct-Par), whereas full control flow in SaC adds $+5.80$ macro nDCG@20 without LLMCompiler's 57.84\% DAG-formatting error rate. These results suggest that SaC's gains on relational corpora stem from adaptive in-turn control flow rather than call batching.
+
+\textbf{Recall@20 comparison.} Table~\ref{tab:multimetric} shows that SaC likewise leads macro Recall@20 (66.15 versus 60.23 for ReAct), driven by large gains over ReAct on STaRK-Prime ($+11.96$) and STaRK-MAG ($+13.59$). On the 609-article MultiHop-RAG corpus, Fixed and IRCoT attain higher Recall@20 because they always return a full 20-article list, whereas SaC intersects and filters candidates down to a smaller verified set, trading tail recall for much higher Hit@1 (81.33 versus 72.00; Table~\ref{tab:main}). These patterns suggest that programmatic search boosts multi-hop recall on large graphs while sharpening top-rank precision on compact, metadata-rich corpora.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig1_budget_pareto.pdf}
+\caption{Scaling across max turns and prompt-token Pareto frontier on STaRK-Prime and STaRK-MAG ($n=546$, Qwen3.5-27B). (a) Two-benchmark nDCG@20 across max turns $T\in\{1,2,3,6,12\}$; two-turn SaC surpasses twelve-turn ReAct and ReAct-Par. (b) Accuracy versus mean prompt tokens per query.}
+\label{fig:budget}
+\end{figure*}
+
+\subsection{Scaling Across Max Turns and Latency}
+
+\textbf{Turn and prompt-token efficiency.} Varying max turns $T\in\{1,2,3,6,12\}$ on STaRK-Prime and STaRK-MAG ($n=546$; Fig.~\ref{fig:budget}) tests whether tool-calling agents close the gap given more turns. SaC dominates the entire turn and prompt-token frontier: one-turn SaC (48.06 nDCG@20) already matches six-turn ReAct and outperforms upfront ReWOO, while two-turn SaC (54.91) surpasses twelve-turn ReAct and ReAct-Par using $6\times$ fewer turns and $7.2\text{--}7.8\times$ fewer prompt tokens before reaching 62.28 at $T=12$. These trends indicate that extra sequential turns cannot compensate for ReAct's lack of in-turn programmatic composition and compact workspace state.
+
+\textbf{Wall-clock latency trade-off.} Single-threaded profiling on 100 STaRK queries at $T=6$ clarifies the runtime cost of richer turns. Although SaC takes fewer turns than ReAct (4.62 versus 5.78), its median per-query latency is higher (35.85\,s versus 13.80\,s for ReAct and 17.34\,s for ReAct-Par; p95 82.15\,s versus 22.84\,s) because each turn decodes multi-line Python and executes $3.1\times$ more index search and reranking calls. This trade-off suggests that low-turn SaC ($T\le 2$) is preferable under strict token or turn budgets, whereas higher max turns ($T=6$) suit accuracy-critical settings willing to trade extra decode time for $+12.23$ nDCG@20 points over ReAct.
+
+\subsection{Component Ablations and Turn Dynamics}
+
+\textbf{Control flow versus prompting and graph primitives.} On the two graph benchmarks---STaRK-Prime and STaRK-MAG ($n=546$, excluding edge-free MultiHop-RAG and review-centric STaRK-Amazon)---Fig.~\ref{fig:ablation}b isolates each SaC component. Replacing our default prompt (with brief usage examples) by primitive signatures alone (Minimal prompt) dips only $-2.74$ nDCG@20 and still beats DAG-SaC, ReAct-Par, and ReAct by $+6.60\text{--}9.49$ points. Conversely, removing conditionals, loops, and inspection (DAG-SaC) drops $-9.34$ points, and disabling neighborhood expansion (No graph joins) drops $-28.65$. These ablations confirm that executable control flow over relational primitives---rather than prompt engineering---drives SaC's gains.
+
+\textbf{Turn-by-turn progress and error recovery.} Figure~\ref{fig:ablation}a tracks accuracy across turns $t\in\{1,2,3,6\}$ on the three multi-hop benchmarks ($n=846$), scoring each turn's candidates before final reranking. Because one Python program executes a full multi-hop join, SaC beats single-pass Fixed on Turn~1 (53.60 versus 50.28 nDCG@20), whereas ReAct starts at 32.10 and needs all six turns to pass Fixed. Without usage examples, Minimal prompt starts lower (46.41) yet catches up near SaC by Turn~6 (63.33 versus 65.07). Likewise, on the 4.70\% of turns with syntax or runtime errors, prior variables remain in the workspace so the next turn fixes only the failed step. Thus, SaC reaches high Turn-1 accuracy while using later turns to refine code and recover from errors.
+
+\begin{table}[t]
+\centering
+\caption{Cross-Model Scaling (nDCG@20 and Hit@1, \%, $n=846$, Max Turns $T=6$)}
+\label{tab:crossmodel}
+\footnotesize
+\setlength{\tabcolsep}{2.2pt}
+\renewcommand{\arraystretch}{1.05}
+\begin{tabular*}{\columnwidth}{@{\extracolsep{\fill}}lcccccccc@{}}
+\toprule
+ & \multicolumn{2}{c}{ReAct} & \multicolumn{2}{c}{ReAct-Par} & \multicolumn{2}{c}{DAG-SaC} & \multicolumn{2}{c}{SaC (Ours)} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-7}\cmidrule(lr){8-9}
+Backbone & nDCG & H@1 & nDCG & H@1 & nDCG & H@1 & nDCG & H@1 \\
+\midrule
+Qwen3.5-9B & 47.92 & 46.33 & 48.22 & 47.61 & \underline{\textbf{48.68}} & 49.23 & 47.29 & \underline{\textbf{50.56}} \\
+Qwen3-14B & 42.08 & 44.19 & 38.21 & 40.38 & 40.41 & 40.13 & \underline{\textbf{43.32}} & \underline{\textbf{46.32}} \\
+Qwen2.5-32B & 42.90 & 46.40 & 36.58 & 39.81 & 44.95 & 45.96 & \underline{\textbf{46.34}} & \underline{\textbf{47.00}} \\
+Qwen3.5-27B & 55.71 & 55.32 & 57.85 & 56.04 & 59.73 & 59.04 & \underline{\textbf{65.94}} & \underline{\textbf{65.85}} \\
+\bottomrule
+\end{tabular*}
+\tabnote{Three-benchmark macro across STaRK-Prime, STaRK-MAG, and MultiHop-RAG. Bold marks row best per metric; \underline{underline} marks best programmatic method.}
+\end{table}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig2_ablation_anytime.pdf}
+\caption{Turn-by-turn progress and component ablation on Qwen3.5-27B (max turns $T=6$). (a) Three-benchmark nDCG@20 ($n=846$) across turns $t\in\{1,2,3,6\}$ prior to final reranking; Minimal prompt exposes only primitive signatures without usage examples. (b) Component ablation on STaRK-Prime and STaRK-MAG ($n=546$) showing deltas relative to SaC (Ours).}
+\label{fig:ablation}
+\end{figure*}
+
+\subsection{Model Scaling and Domain Scope Boundaries}\label{sec:scaling}
+
+\textbf{Model scaling.} Table~\ref{tab:crossmodel} evaluates four agents across four open-weight backbones (9B--32B) on the three multi-hop benchmarks ($n=846$). On Qwen3.5-9B, SaC already leads Hit@1 (50.56), though aggressive filtering leaves it slightly behind DAG-SaC on nDCG@20. From 14B upward, SaC ranks first on both nDCG@20 and Hit@1 across every backbone---outperforming ReAct on Qwen3-14B, Qwen2.5-32B, and Qwen3.5-27B---and stronger coding capability amplifies its lead: upgrading from Qwen2.5-32B to Qwen3.5-27B boosts SaC by $+19.60$ nDCG@20 points versus $+12.81$ for ReAct. These results indicate that SaC leads consistently across 14B+ backbones and benefits disproportionately as model coding capability improves.
+
+\textbf{Domain scope boundaries.} Comparing all four benchmarks clarifies when programmatic search is unnecessary. Unlike STaRK-Prime, STaRK-MAG, and MultiHop-RAG, STaRK-Amazon queries describe soft, subjective product qualities in free-text customer reviews. On STaRK-Amazon (Tables~\ref{tab:main} and~\ref{tab:multimetric}), single-pass Fixed leads nDCG@20 (53.96), Hit@5, and Recall@20 while single-turn ReWOO leads Hit@1 (59.76), beating every multi-turn agent---including ReAct (48.80 nDCG@20) and SaC (48.25)---as hard filters and intersections over noisy review matches discard relevant products. This boundary suggests that SaC suits explicit relational and metadata-constrained retrieval, whereas hybrid reranking suffices for soft text matching.
+
+% ====================================================================
+\section{Conclusion}
+
+We studied Search-as-Code (SaC) over eleven domain-agnostic retrieval primitives across 1,010 semi-structured queries. Under matched primitive access and shared cross-encoder reranking, SaC outperforms ReAct, parallel tool calling, and upfront or DAG planners across nDCG@20, Hit@1, Hit@5, and Recall@20 in fewer turns. Controlled ablations trace these gains to executable Python control flow---conditional fallbacks, loops, and candidate inspection---and cross-turn variable persistence, rather than call batching or prompt engineering. Two-turn SaC surpasses twelve-turn ReAct variants at $7.2\text{--}7.8\times$ lower prompt-token cost, scales strongly across 14B+ code-capable backbones, and delineates where single-pass hybrid reranking suffices on soft text queries.
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}

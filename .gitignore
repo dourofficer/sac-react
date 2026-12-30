@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Large generated data, indices, model weights, and raw runs
+data/
+index/
+models/
+runs/
+logs/
+
+# LaTeX build artifacts
+paper/*.aux
+paper/*.bbl
+paper/*.blg
+paper/*.fdb_latexmk
+paper/*.fls
+paper/*.log
+paper/*.out
+paper/*.synctex.gz
+paper/*.toc
+paper/figures/*.png
+paper/ijcnn2027_sac_paper.zip
+
+# OS / Editor
+.DS_Store
+*.swp
